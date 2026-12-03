@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.SocketException;
 import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
@@ -31,7 +32,10 @@ public class NamedPipeJniSocket extends FileSocket {
   private BufferedSource source;
   private BufferedSink sink;
 
-  private final Timeout ioTimeout = new Timeout().timeout(1000, TimeUnit.MILLISECONDS);
+  // shared and mutable: setSoTimeout() updates this instance, which NamedPipeSource/NamedPipeSink
+  // read from on every call, so a timeout change takes effect immediately without recreating the streams.
+  // 0 means no timeout (blocks indefinitely), matching java.net.Socket's default SO_TIMEOUT.
+  private final Timeout ioTimeout = new Timeout();
 
   @Override
   public void connect(SocketAddress endpoint, int timeout) throws IOException {
@@ -42,18 +46,40 @@ public class NamedPipeJniSocket extends FileSocket {
     InetSocketAddress inetSocketAddress = (InetSocketAddress) endpoint;
     InetAddress address = inetSocketAddress.getAddress();
     String socketPath = decodeHostname(address);
-    connect(socketPath);
+    connect(socketPath, timeout);
   }
 
-  void connect(String socketPath) {
+  void connect(String socketPath) throws IOException {
+    connect(socketPath, 10_000);
+  }
+
+  void connect(String socketPath, int timeoutMs) throws IOException {
     socketPath = socketPath.replace("/", "\\");
     log.debug("connect via '{}'...", socketPath);
 
-    handle = NamedPipeUtils.connect(socketPath, 10_000, 500, 50);
+    handle = NamedPipeUtils.connect(socketPath, timeoutMs, 500, 50);
 
     connected = true;
     source = Okio.buffer(new NamedPipeSource(handle, ioTimeout));
     sink = Okio.buffer(new NamedPipeSink(handle, ioTimeout));
+  }
+
+  @Override
+  public void setSoTimeout(int timeout) throws SocketException {
+    if (timeout < 0) {
+      throw new IllegalArgumentException("timeout can't be negative");
+    }
+    if (timeout == 0) {
+      ioTimeout.clearTimeout();
+    }
+    else {
+      ioTimeout.timeout(timeout, TimeUnit.MILLISECONDS);
+    }
+  }
+
+  @Override
+  public int getSoTimeout() throws SocketException {
+    return (int) (ioTimeout.timeoutNanos() / 1_000_000);
   }
 
   @Override

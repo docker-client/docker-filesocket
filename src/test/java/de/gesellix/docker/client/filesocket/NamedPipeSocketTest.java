@@ -11,6 +11,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Date;
@@ -21,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import static java.net.InetAddress.getByAddress;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NamedPipeSocketTest {
 
@@ -29,6 +32,25 @@ class NamedPipeSocketTest {
   void canConnect() throws IOException {
     try (NamedPipeSocket namedPipeSocket = new NamedPipeSocket()) {
       namedPipeSocket.connect(new InetSocketAddress(getByAddress(namedPipeSocket.encodeHostname("//./pipe/docker_engine"), new byte[] {0, 0, 0, 0}), 0));
+    }
+  }
+
+  @Test
+  @EnabledOnOs(OS.WINDOWS)
+  void readRespectsSoTimeout() throws IOException {
+    // Regression test: getInputStream() used to be backed by Channels.newInputStream(AsynchronousByteChannel),
+    // which blocks on Future#get() with no timeout at all, so setSoTimeout() was silently ignored and a read
+    // on an idle pipe hung forever. It must now throw SocketTimeoutException within roughly soTimeout millis.
+    try (NamedPipeSocket namedPipeSocket = new NamedPipeSocket()) {
+      namedPipeSocket.connect(new InetSocketAddress(getByAddress(namedPipeSocket.encodeHostname("//./pipe/docker_engine"), new byte[] {0, 0, 0, 0}), 0));
+      namedPipeSocket.setSoTimeout(500);
+      InputStream is = namedPipeSocket.getInputStream();
+
+      long start = System.currentTimeMillis();
+      // never send a request, so the pipe stays idle and the read has nothing to complete with
+      assertThrows(SocketTimeoutException.class, () -> is.read(new byte[1024]));
+      long duration = System.currentTimeMillis() - start;
+      assertTrue(duration < 5000, "timeout took way longer than the configured soTimeout: " + duration + "ms");
     }
   }
 
