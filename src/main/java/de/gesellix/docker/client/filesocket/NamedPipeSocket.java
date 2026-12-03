@@ -128,7 +128,7 @@ public class NamedPipeSocket extends FileSocket {
   }
 
   @Override
-  public InputStream getInputStream() {
+  public synchronized InputStream getInputStream() {
     if (inputStream == null) {
       this.inputStream = new TimeoutAwareInputStream();
     }
@@ -136,7 +136,7 @@ public class NamedPipeSocket extends FileSocket {
   }
 
   @Override
-  public OutputStream getOutputStream() {
+  public synchronized OutputStream getOutputStream() {
     if (outputStream == null) {
       this.outputStream = new TimeoutAwareOutputStream();
     }
@@ -159,13 +159,30 @@ public class NamedPipeSocket extends FileSocket {
     }
   }
 
+  private void ensureOpen() throws SocketException {
+    if (closed.get()) {
+      throw new SocketException("Socket is closed");
+    }
+    if (!connected.get()) {
+      throw new SocketException("Socket is not connected");
+    }
+  }
+
   /**
    * {@link java.nio.channels.Channels#newInputStream(java.nio.channels.AsynchronousByteChannel)} blocks on
    * {@link Future#get()} with no timeout at all, so {@link #setSoTimeout(int)} (and e.g. OkHttp's readTimeout,
    * which relies on it) would silently have no effect and a stalled/idle hijacked stream would block forever.
    * This reimplements the stream on top of {@link Future#get(long, TimeUnit)} instead, honoring soTimeout.
+   * <p>
+   * Reads go into an internal buffer owned by this stream. When a read times out, the underlying channel read
+   * can't be cancelled and stays pending; it's kept and awaited again by the next {@link #read(byte[], int, int)}.
+   * That way no bytes get lost, the caller's array is never written to after read() has returned, and there is
+   * never more than one outstanding read on the pipe.
    */
   private class TimeoutAwareInputStream extends InputStream {
+
+    private final ByteBuffer readBuffer = (ByteBuffer) ByteBuffer.allocate(8192).limit(0);
+    private Future<Integer> pendingRead;
 
     @Override
     public int read() throws IOException {
@@ -175,26 +192,36 @@ public class NamedPipeSocket extends FileSocket {
     }
 
     @Override
-    public int read(byte[] b, int off, int len) throws IOException {
+    public synchronized int read(byte[] b, int off, int len) throws IOException {
+      if (off < 0 || len < 0 || len > b.length - off) {
+        throw new IndexOutOfBoundsException();
+      }
       if (len == 0) {
         return 0;
       }
-      ByteBuffer buffer = ByteBuffer.wrap(b, off, len);
-      Future<Integer> future = channel.read(buffer);
+      if (pendingRead == null && readBuffer.hasRemaining()) {
+        return drainTo(b, off, len);
+      }
+
+      if (pendingRead == null) {
+        ensureOpen();
+        readBuffer.clear();
+        pendingRead = channel.read(readBuffer);
+      }
       int timeout = soTimeout;
+      int n;
       try {
-        return timeout > 0
-            ? future.get(timeout, TimeUnit.MILLISECONDS)
-            : future.get();
+        n = timeout > 0
+            ? pendingRead.get(timeout, TimeUnit.MILLISECONDS)
+            : pendingRead.get();
       }
       catch (TimeoutException e) {
-        // best effort: the underlying ReadFile may already be past the point of no return and could still
-        // complete (consuming pipe bytes) after we've given up waiting for it. Treat the connection as
-        // unusable afterwards, like other transports do on a read timeout.
-        future.cancel(true);
+        // keep pendingRead, the next read() continues waiting for it
         throw new SocketTimeoutException("Read timed out after " + timeout + "ms");
       }
       catch (ExecutionException e) {
+        pendingRead = null;
+        readBuffer.limit(0);
         Throwable cause = e.getCause();
         if (cause instanceof IOException) {
           throw (IOException) cause;
@@ -202,9 +229,29 @@ public class NamedPipeSocket extends FileSocket {
         throw new IOException(cause);
       }
       catch (InterruptedException e) {
+        // keep pendingRead, it's still owned by the channel
         Thread.currentThread().interrupt();
         throw new InterruptedIOException("Read interrupted");
       }
+
+      pendingRead = null;
+      if (n < 0) {
+        readBuffer.limit(0);
+        return -1;
+      }
+      readBuffer.flip();
+      return drainTo(b, off, len);
+    }
+
+    private int drainTo(byte[] b, int off, int len) {
+      int count = Math.min(len, readBuffer.remaining());
+      readBuffer.get(b, off, count);
+      return count;
+    }
+
+    @Override
+    public synchronized int available() {
+      return pendingRead == null ? readBuffer.remaining() : 0;
     }
 
     @Override
@@ -225,6 +272,7 @@ public class NamedPipeSocket extends FileSocket {
       if (len == 0) {
         return;
       }
+      ensureOpen();
       ByteBuffer buffer = ByteBuffer.wrap(b, off, len);
       while (buffer.hasRemaining()) {
         Future<Integer> future = channel.write(buffer);

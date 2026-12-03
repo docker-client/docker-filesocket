@@ -26,8 +26,8 @@ public class NamedPipeJniSocket extends FileSocket {
   private static final Logger log = LoggerFactory.getLogger(NamedPipeJniSocket.class);
 
   private WinNT.HANDLE handle;
-  private boolean connected = false;
-  private boolean closed = false;
+  private volatile boolean connected = false;
+  private volatile boolean closed = false;
 
   private BufferedSource source;
   private BufferedSink sink;
@@ -131,6 +131,27 @@ public class NamedPipeJniSocket extends FileSocket {
   @Override
   public boolean isClosed() {
     return closed;
+  }
+
+  @Override
+  public boolean isBound() {
+    return connected;
+  }
+
+  @Override
+  public void shutdownOutput() throws SocketException {
+    // Named pipes have no half-close, see NamedPipeSocket#shutdownOutput(). Without this override, the
+    // inherited implementation would fail, because it relies on a SocketImpl that is never connected.
+    if (!connected) {
+      throw new SocketException("Socket is not connected");
+    }
+  }
+
+  @Override
+  public void shutdownInput() throws SocketException {
+    if (!connected) {
+      throw new SocketException("Socket is not connected");
+    }
   }
 
   private void ensureOpen() throws IOException {
