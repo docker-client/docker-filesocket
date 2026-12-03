@@ -19,6 +19,8 @@ public class UnixSocket extends FileSocket {
   private static final Logger log = LoggerFactory.getLogger(UnixSocket.class);
 
   private AFUNIXSocket socket = null;
+  // SO_TIMEOUT set before connect(), applied to the actual socket once it exists
+  private Integer pendingSoTimeout = null;
 
   @Override
   public void connect(SocketAddress endpoint, int timeout) throws IOException {
@@ -36,7 +38,65 @@ public class UnixSocket extends FileSocket {
 
     socket = AFUNIXSocket.newInstance();
     socket.connect(AFUNIXSocketAddress.of(socketFile), socketTimeout);
-    socket.setSoTimeout(socketTimeout);
+    // keeps the previous default (read timeout = connect timeout) unless a timeout has been set explicitly
+    socket.setSoTimeout(pendingSoTimeout != null ? pendingSoTimeout : socketTimeout);
+  }
+
+  // All of the following must be delegated to the actual AFUNIXSocket: the inherited java.net.Socket
+  // implementations operate on this wrapper's own SocketImpl, which never gets connected. That made e.g.
+  // setSoTimeout() (OkHttp's readTimeout) a no-op, and shutdownOutput() (called by OkHttp when closing the
+  // request body of a hijacked attach/exec stream) fail with "SocketException: Not connected".
+
+  @Override
+  public synchronized void setSoTimeout(int timeout) throws SocketException {
+    if (timeout < 0) {
+      throw new IllegalArgumentException("timeout can't be negative");
+    }
+    if (socket == null) {
+      pendingSoTimeout = timeout;
+    }
+    else {
+      socket.setSoTimeout(timeout);
+    }
+  }
+
+  @Override
+  public synchronized int getSoTimeout() throws SocketException {
+    if (socket == null) {
+      return pendingSoTimeout != null ? pendingSoTimeout : 0;
+    }
+    return socket.getSoTimeout();
+  }
+
+  @Override
+  public void shutdownInput() throws IOException {
+    if (socket == null) {
+      throw new SocketException("Socket is not connected");
+    }
+    socket.shutdownInput();
+  }
+
+  @Override
+  public void shutdownOutput() throws IOException {
+    if (socket == null) {
+      throw new SocketException("Socket is not connected");
+    }
+    socket.shutdownOutput();
+  }
+
+  @Override
+  public boolean isInputShutdown() {
+    return socket != null && socket.isInputShutdown();
+  }
+
+  @Override
+  public boolean isOutputShutdown() {
+    return socket != null && socket.isOutputShutdown();
+  }
+
+  @Override
+  public boolean isBound() {
+    return socket != null && socket.isBound();
   }
 
   @Override
