@@ -20,6 +20,42 @@ public interface ExtendedKernel32 extends Library {
   );
 
   /**
+   * Variant taking the raw OVERLAPPED pointer. Prefer this one for overlapped I/O: passing a
+   * {@link WinBase.OVERLAPPED} Structure lets JNA auto-write its Java-side fields into native memory
+   * before the call, overwriting the completion status set by the kernel.
+   */
+  boolean GetOverlappedResult(
+      WinNT.HANDLE hFile,
+      Pointer lpOverlapped,
+      IntByReference lpNumberOfBytesTransferred,
+      boolean bWait
+  );
+
+  /**
+   * ReadFile with a native buffer and raw OVERLAPPED pointer, both of which must stay valid
+   * until the (possibly asynchronous) operation has completed.
+   */
+  boolean ReadFile(
+      WinNT.HANDLE hFile,
+      Pointer lpBuffer,
+      int nNumberOfBytesToRead,
+      IntByReference lpNumberOfBytesRead,
+      Pointer lpOverlapped
+  );
+
+  /**
+   * WriteFile with a native buffer and raw OVERLAPPED pointer, both of which must stay valid
+   * until the (possibly asynchronous) operation has completed.
+   */
+  boolean WriteFile(
+      WinNT.HANDLE hFile,
+      Pointer lpBuffer,
+      int nNumberOfBytesToWrite,
+      IntByReference lpNumberOfBytesWritten,
+      Pointer lpOverlapped
+  );
+
+  /**
    * Cancels all pending I/O operations on the specified file handle.
    *
    * @param hFile        The handle to the file or I/O device.

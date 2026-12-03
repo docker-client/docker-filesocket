@@ -3,12 +3,15 @@ package de.gesellix.docker.client.filesocket;
 import static com.sun.jna.platform.win32.WinBase.INVALID_HANDLE_VALUE;
 
 import java.io.IOException;
+import java.lang.ref.Reference;
 import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.sun.jna.Memory;
+import com.sun.jna.Pointer;
 import com.sun.jna.platform.win32.Kernel32;
 import com.sun.jna.platform.win32.WinBase;
 import com.sun.jna.platform.win32.WinError;
@@ -110,51 +113,60 @@ public final class NamedPipeUtils {
    * event handle) may already have overwritten it.
    */
   public static int readOverlapped(WinNT.HANDLE handle, byte[] buf, int timeoutMillis) throws IOException {
+    if (buf.length == 0) {
+      return 0;
+    }
     WinNT.HANDLE evt = Kernel32.INSTANCE.CreateEvent(null, false, false, null);
     if (evt == null || WinBase.INVALID_HANDLE_VALUE.equals(evt)) {
       throw new IOException("CreateEvent failed: " + Kernel32.INSTANCE.GetLastError());
     }
 
-    WinBase.OVERLAPPED overlapped = new WinBase.OVERLAPPED();
-    overlapped.hEvent = evt;
-    overlapped.write(); // write the struct to native memory
+    // Both the data buffer and the OVERLAPPED struct must stay at a stable native address until the I/O has
+    // completed, because the kernel writes into them asynchronously. A plain byte[] doesn't qualify: JNA only
+    // copies/pins it for the duration of the ReadFile() call itself, so a pending read would land in memory
+    // that has already been released (and the data would never reach buf).
+    Memory nativeBuf = new Memory(buf.length);
+    WinBase.OVERLAPPED overlapped = newOverlapped(evt);
+    // Only ever pass the raw pointer to native calls: passing the Structure makes JNA auto-write its (stale)
+    // Java-side fields back into native memory before each call, which would clobber the completion status
+    // the kernel has written in the meantime -- e.g. resetting Internal to STATUS_PENDING, which makes
+    // GetOverlappedResult report ERROR_IO_INCOMPLETE (bWait=false) or wait forever on the auto-reset event
+    // that has already been consumed (bWait=true).
+    Pointer ol = overlapped.getPointer();
 
     try {
       IntByReference bytesRead = new IntByReference();
-      boolean ok = Kernel32.INSTANCE.ReadFile(handle, buf, buf.length, null, overlapped);
+      boolean ok = ExtendedKernel32.INSTANCE.ReadFile(handle, nativeBuf, buf.length, null, ol);
       if (!ok) {
         int err = Kernel32.INSTANCE.GetLastError();
         if (err != WinError.ERROR_IO_PENDING) {
-          if (err == WinError.ERROR_BROKEN_PIPE || err == WinError.ERROR_PIPE_NOT_CONNECTED || err == WinError.ERROR_NO_DATA) {
+          if (isPeerClosed(err)) {
             return -1; // EOF: pipe closed by peer
           }
           throw new IOException("ReadFile failed: " + err);
         }
 
-        int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, timeoutMillis);
+        int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, toWaitMillis(timeoutMillis));
         if (wait != WinBase.WAIT_OBJECT_0) {
-          // Give up waiting and cancel the still-pending read. CancelIoEx only *requests* cancellation --
-          // the kernel may still be about to write into `overlapped`/signal `evt` after it returns. We must
-          // block until that's truly settled (GetOverlappedResult with bWait=true) before this method
-          // returns and evt/overlapped become eligible for cleanup/GC; otherwise the OS can end up writing
-          // into freed native memory once the JNA-backed structures are gone, corrupting the heap. The
-          // drain call's own result/error is irrelevant here, we only need it to have happened.
-          ExtendedKernel32.INSTANCE.CancelIoEx(handle, overlapped.getPointer());
-          ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, overlapped, new IntByReference(), true);
+          // Give up waiting and cancel the still-pending read. CancelIoEx only *requests* cancellation, so we
+          // must block until the operation has truly settled (GetOverlappedResult with bWait=true) before the
+          // native memory becomes eligible for GC.
+          ExtendedKernel32.INSTANCE.CancelIoEx(handle, ol);
+          if (ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, ol, bytesRead, true) && bytesRead.getValue() > 0) {
+            // the read completed just before the cancellation took effect: don't drop the data
+            return copyRead(nativeBuf, buf, bytesRead.getValue());
+          }
           throw new SocketTimeoutException("Named pipe read timed out after " + timeoutMillis + "ms");
         }
       }
 
-      // Pick up the result. bWait=true here: we already know the op is done (synchronous ReadFile) or its
-      // event is signaled (async path above), so this never actually blocks -- but bWait=false raced with
-      // the OS occasionally still settling the completion state right after a synchronous ReadFile, causing
-      // spurious ERROR_IO_INCOMPLETE (996).
-      if (!ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, overlapped, bytesRead, true)) {
+      // The operation is done (synchronous ReadFile) or its event is signaled, so this doesn't block.
+      if (!ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, ol, bytesRead, true)) {
         int err = Kernel32.INSTANCE.GetLastError();
         if (err == WinError.ERROR_OPERATION_ABORTED) {
           return -1; // EOF: read was cancelled, e.g. via CancelIoEx() during close()
         }
-        if (err == WinError.ERROR_BROKEN_PIPE || err == WinError.ERROR_PIPE_NOT_CONNECTED || err == WinError.ERROR_NO_DATA) {
+        if (isPeerClosed(err)) {
           return -1; // EOF: pipe closed by peer
         }
         throw new IOException("GetOverlappedResult(read) failed: " + err);
@@ -162,10 +174,12 @@ public final class NamedPipeUtils {
 
       int n = bytesRead.getValue();
       log.debug("Bytes read: {}", n);
-      return n == 0 ? -1 : n; // 0 bytes on a message-mode pipe read signals EOF
+      return n == 0 ? -1 : copyRead(nativeBuf, buf, n); // 0 bytes on a message-mode pipe read signals EOF
     }
     finally {
       closeHandle(evt);
+      Reference.reachabilityFence(overlapped);
+      Reference.reachabilityFence(nativeBuf);
     }
   }
 
@@ -183,12 +197,23 @@ public final class NamedPipeUtils {
 
     final long deadline = timeoutMs == 0 ? Long.MAX_VALUE : System.nanoTime() + (long) timeoutMs * 1_000_000L;
 
+    // see readOverlapped() on why the data has to live in native memory for overlapped I/O
+    Memory nativeBuf = new Memory(len);
+    nativeBuf.write(0, buf, 0, len);
+
     int totalWritten = 0;
 
     while (totalWritten < len) {
-      long remainingMs = deadline == Long.MAX_VALUE ? Integer.MAX_VALUE : (deadline - System.nanoTime()) / 1_000_000L;
-      if (remainingMs <= 0) {
-        throw new SocketTimeoutException("writeOverlapped: overall timeout after " + timeoutMs + "ms; written=" + totalWritten + "/" + len);
+      int waitMillis;
+      if (deadline == Long.MAX_VALUE) {
+        waitMillis = WinBase.INFINITE;
+      }
+      else {
+        long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+        if (remainingMs <= 0) {
+          throw new SocketTimeoutException("writeOverlapped: overall timeout after " + timeoutMs + "ms; written=" + totalWritten + "/" + len);
+        }
+        waitMillis = (int) Math.min(Integer.MAX_VALUE - 1, remainingMs);
       }
 
       WinNT.HANDLE evt = Kernel32.INSTANCE.CreateEvent(null, false, false, null);
@@ -196,39 +221,44 @@ public final class NamedPipeUtils {
         throw new IOException("CreateEvent failed: " + Kernel32.INSTANCE.GetLastError());
       }
 
-      WinBase.OVERLAPPED ol = new WinBase.OVERLAPPED();
-      ol.hEvent = evt;
-      ol.write();
+      // see readOverlapped() on why only the raw pointer is passed to native calls
+      WinBase.OVERLAPPED overlapped = newOverlapped(evt);
+      Pointer ol = overlapped.getPointer();
 
       try {
         IntByReference bytesWritten = new IntByReference();
-        boolean ok = Kernel32.INSTANCE.WriteFile(handle, buf, len, null, ol);
+        // continue after what has already been written, a partial write must not resend the beginning
+        boolean ok = ExtendedKernel32.INSTANCE.WriteFile(handle, nativeBuf.share(totalWritten), len - totalWritten, null, ol);
         if (!ok) {
           int err = Kernel32.INSTANCE.GetLastError();
 
           if (err != WinError.ERROR_IO_PENDING) {
-            if (err == WinError.ERROR_NO_DATA || err == WinError.ERROR_BROKEN_PIPE) {
-              throw new IOException("writeOverlapped: pipe closed by peer");
+            if (isPeerClosed(err)) {
+              throw new IOException("writeOverlapped: pipe closed by peer (" + err + ")");
             }
             throw new IOException("WriteFile failed: " + err);
           }
 
-          int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, (int) Math.min(Integer.MAX_VALUE, remainingMs));
+          int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, waitMillis);
           if (wait != WinBase.WAIT_OBJECT_0) {
             // see the matching comment in readOverlapped: must drain via GetOverlappedResult(bWait=true)
-            // before returning, or the kernel can still write into ol/evt after they're freed/GC'd.
-            ExtendedKernel32.INSTANCE.CancelIoEx(handle, ol.getPointer());
-            ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, ol, new IntByReference(), true);
-            throw new SocketTimeoutException("writeOverlapped: wait timed out (wait=" + wait + ")");
+            // before the native memory becomes eligible for GC.
+            ExtendedKernel32.INSTANCE.CancelIoEx(handle, ol);
+            IntByReference drained = new IntByReference();
+            ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, ol, drained, true);
+            throw new SocketTimeoutException("writeOverlapped: wait timed out (wait=" + wait + "); written="
+                                             + (totalWritten + Math.max(0, drained.getValue())) + "/" + len);
           }
         }
 
-        // bWait=true: same rationale as in readOverlapped -- avoids racing a synchronous WriteFile
-        // completion, which could otherwise surface a spurious ERROR_IO_INCOMPLETE (996).
+        // The operation is done (synchronous WriteFile) or its event is signaled, so this doesn't block.
         if (!ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, ol, bytesWritten, true)) {
           int err = Kernel32.INSTANCE.GetLastError();
           if (err == WinError.ERROR_OPERATION_ABORTED) {
             throw new IOException("writeOverlapped: operation aborted");
+          }
+          if (isPeerClosed(err)) {
+            throw new IOException("writeOverlapped: pipe closed by peer (" + err + ")");
           }
           throw new IOException("GetOverlappedResult(write) failed: " + err);
         }
@@ -243,8 +273,35 @@ public final class NamedPipeUtils {
       }
       finally {
         closeHandle(evt);
+        Reference.reachabilityFence(overlapped);
       }
     }
+    Reference.reachabilityFence(nativeBuf);
+  }
+
+  private static WinBase.OVERLAPPED newOverlapped(WinNT.HANDLE evt) {
+    WinBase.OVERLAPPED overlapped = new WinBase.OVERLAPPED();
+    overlapped.hEvent = evt;
+    overlapped.write(); // write the struct to native memory once, the kernel owns it from now on
+    overlapped.setAutoSynch(false);
+    return overlapped;
+  }
+
+  private static int copyRead(Memory nativeBuf, byte[] buf, int n) {
+    nativeBuf.read(0, buf, 0, n);
+    return n;
+  }
+
+  /**
+   * Maps a Java-style timeout (0 = wait indefinitely) to a WaitForSingleObject timeout,
+   * where 0 would mean "don't wait at all".
+   */
+  private static int toWaitMillis(int timeoutMillis) {
+    return timeoutMillis <= 0 ? WinBase.INFINITE : timeoutMillis;
+  }
+
+  private static boolean isPeerClosed(int err) {
+    return err == WinError.ERROR_BROKEN_PIPE || err == WinError.ERROR_PIPE_NOT_CONNECTED || err == WinError.ERROR_NO_DATA;
   }
 
   public static boolean readToBuffer(HANDLE handle, byte[] buf, IntByReference bytesRead) {

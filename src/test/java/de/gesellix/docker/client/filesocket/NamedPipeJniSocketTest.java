@@ -7,16 +7,20 @@ import static com.sun.jna.platform.win32.WinBase.PIPE_TYPE_BYTE;
 import static com.sun.jna.platform.win32.WinBase.PIPE_WAIT;
 import static com.sun.jna.platform.win32.WinError.ERROR_PIPE_CONNECTED;
 import static java.net.InetAddress.getByAddress;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -26,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Disabled;
@@ -220,6 +225,125 @@ class NamedPipeJniSocketTest {
 
     client.close();
     serverThread.join();
+  }
+
+  @Test
+  @EnabledOnOs(OS.WINDOWS)
+  public void pendingOverlappedReadAndWriteTransferCorrectData() throws Exception {
+    // Regression test for the overlapped I/O path, where the operation doesn't complete synchronously:
+    // - the payload exceeds the pipe buffer, so the client's WriteFile goes pending until the server reads
+    // - the server delays its response, so the client's ReadFile goes pending as well
+    // Both used to break: JNA only kept the byte[] valid during the native call itself, and a default
+    // soTimeout of 0 was passed to WaitForSingleObject as "don't wait at all".
+    String pipePath = "\\\\.\\pipe\\filesocket_test_pending_io";
+    byte[] payload = new byte[64 * 1024];
+    for (int i = 0; i < payload.length; i++) {
+      payload[i] = (byte) (i % 251);
+    }
+    byte[] response = "delayed response".getBytes(StandardCharsets.UTF_8);
+
+    CountDownLatch pipeCreated = new CountDownLatch(1);
+    AtomicReference<Throwable> serverError = new AtomicReference<>();
+    Thread serverThread = new Thread(() -> {
+      WinNT.HANDLE pipeHandle = Kernel32.INSTANCE.CreateNamedPipe(
+          pipePath,
+          PIPE_ACCESS_DUPLEX,
+          PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+          1, 4096, 4096, 0, null
+      );
+      try {
+        assertNotEquals(INVALID_HANDLE_VALUE, pipeHandle, "Invalid pipe handle");
+        pipeCreated.countDown();
+        assertTrue(Kernel32.INSTANCE.ConnectNamedPipe(pipeHandle, null)
+                   || Kernel32.INSTANCE.GetLastError() == ERROR_PIPE_CONNECTED, "Client failed to connect");
+
+        // let the client's write go pending before reading anything
+        Thread.sleep(300);
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        byte[] readBuffer = new byte[4096];
+        IntByReference bytesRead = new IntByReference();
+        while (received.size() < payload.length) {
+          assertTrue(NamedPipeUtils.readToBuffer(pipeHandle, readBuffer, bytesRead), "Server read failed");
+          received.write(readBuffer, 0, bytesRead.getValue());
+        }
+        assertArrayEquals(payload, received.toByteArray(), "Server received corrupted payload");
+
+        // let the client's read go pending before responding
+        Thread.sleep(300);
+        IntByReference written = new IntByReference();
+        assertTrue(NamedPipeUtils.writeFromBuffer(pipeHandle, response, response.length, written), "Server write failed");
+        Kernel32.INSTANCE.FlushFileBuffers(pipeHandle);
+      }
+      catch (Throwable t) {
+        serverError.set(t);
+        pipeCreated.countDown();
+      }
+      finally {
+        Kernel32.INSTANCE.DisconnectNamedPipe(pipeHandle);
+        NamedPipeUtils.closeHandle(pipeHandle);
+      }
+    });
+    serverThread.start();
+    assertTrue(pipeCreated.await(2, TimeUnit.SECONDS), "Server did not create pipe in time");
+
+    try (NamedPipeJniSocket client = new NamedPipeJniSocket()) {
+      client.connect(pipePath);
+      assertEquals(0, client.getSoTimeout());
+
+      OutputStream os = client.getOutputStream();
+      os.write(payload);
+      os.flush();
+
+      InputStream is = client.getInputStream();
+      byte[] buf = new byte[1024];
+      int read = is.read(buf);
+      assertEquals(new String(response, StandardCharsets.UTF_8), new String(buf, 0, read, StandardCharsets.UTF_8));
+    }
+    finally {
+      serverThread.join(5000);
+    }
+    if (serverError.get() != null) {
+      throw new AssertionError("Server failed", serverError.get());
+    }
+  }
+
+  @Test
+  @EnabledOnOs(OS.WINDOWS)
+  public void readRespectsSoTimeout() throws Exception {
+    String pipePath = "\\\\.\\pipe\\filesocket_test_so_timeout";
+    CountDownLatch pipeCreated = new CountDownLatch(1);
+    CountDownLatch done = new CountDownLatch(1);
+    Thread serverThread = new Thread(() -> {
+      WinNT.HANDLE pipeHandle = Kernel32.INSTANCE.CreateNamedPipe(
+          pipePath, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, null);
+      pipeCreated.countDown();
+      Kernel32.INSTANCE.ConnectNamedPipe(pipeHandle, null);
+      try {
+        done.await(10, TimeUnit.SECONDS); // stay idle, never send anything
+      }
+      catch (InterruptedException ignored) {
+      }
+      Kernel32.INSTANCE.DisconnectNamedPipe(pipeHandle);
+      NamedPipeUtils.closeHandle(pipeHandle);
+    });
+    serverThread.start();
+    assertTrue(pipeCreated.await(2, TimeUnit.SECONDS), "Server did not create pipe in time");
+
+    try (NamedPipeJniSocket client = new NamedPipeJniSocket()) {
+      client.connect(pipePath);
+      client.setSoTimeout(300);
+      assertEquals(300, client.getSoTimeout());
+
+      InputStream is = client.getInputStream();
+      long start = System.currentTimeMillis();
+      assertThrows(SocketTimeoutException.class, () -> is.read(new byte[16]));
+      long duration = System.currentTimeMillis() - start;
+      assertTrue(duration >= 250 && duration < 5000, "unexpected timeout duration: " + duration + "ms");
+    }
+    finally {
+      done.countDown();
+      serverThread.join(5000);
+    }
   }
 
   @Test
