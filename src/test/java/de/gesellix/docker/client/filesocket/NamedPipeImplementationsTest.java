@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -143,6 +144,34 @@ class NamedPipeImplementationsTest {
         int read = client.getInputStream().read(buf);
         assertEquals("bye", new String(buf, 0, read, StandardCharsets.UTF_8));
         server.awaitAndRethrow();
+      }
+    }
+
+    @Test
+    void interruptUnblocksPendingRead() throws Exception {
+      // docker-remote-api-client cancels blocking frame reads (attach/exec) via Thread.interrupt(), see
+      // kotlinx.coroutines' runInterruptible. A read without soTimeout must not ignore that.
+      CountDownLatch done = new CountDownLatch(1);
+      try (PipeServer server = new PipeServer(pipeHandle -> done.await(10, TimeUnit.SECONDS));
+           Socket client = connect(server)) {
+        InputStream is = client.getInputStream();
+        AtomicReference<Object> result = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+          try {
+            result.set(is.read(new byte[16]));
+          }
+          catch (IOException e) {
+            result.set(e);
+          }
+        });
+        reader.start();
+        Thread.sleep(300);
+
+        reader.interrupt();
+        reader.join(5000);
+        assertTrue(!reader.isAlive(), "interrupt didn't unblock the reader");
+        assertTrue(result.get() instanceof InterruptedIOException, "expected InterruptedIOException, got " + result.get());
+        done.countDown();
       }
     }
 

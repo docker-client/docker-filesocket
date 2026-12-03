@@ -146,8 +146,8 @@ public final class NamedPipeUtils {
           throw new IOException("ReadFile failed: " + err);
         }
 
-        int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, toWaitMillis(timeoutMillis));
-        if (wait != WinBase.WAIT_OBJECT_0) {
+        WaitResult wait = awaitEvent(evt, timeoutMillis);
+        if (wait != WaitResult.SIGNALED) {
           // Give up waiting and cancel the still-pending read. CancelIoEx only *requests* cancellation, so we
           // must block until the operation has truly settled (GetOverlappedResult with bWait=true) before the
           // native memory becomes eligible for GC.
@@ -156,7 +156,7 @@ public final class NamedPipeUtils {
             // the read completed just before the cancellation took effect: don't drop the data
             return copyRead(nativeBuf, buf, bytesRead.getValue());
           }
-          throw new SocketTimeoutException("Named pipe read timed out after " + timeoutMillis + "ms");
+          throw waitFailure(wait, "Named pipe read", timeoutMillis);
         }
       }
 
@@ -206,7 +206,7 @@ public final class NamedPipeUtils {
     while (totalWritten < len) {
       int waitMillis;
       if (deadline == Long.MAX_VALUE) {
-        waitMillis = WinBase.INFINITE;
+        waitMillis = 0; // wait indefinitely
       }
       else {
         long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
@@ -239,15 +239,19 @@ public final class NamedPipeUtils {
             throw new IOException("WriteFile failed: " + err);
           }
 
-          int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, waitMillis);
-          if (wait != WinBase.WAIT_OBJECT_0) {
+          WaitResult wait = awaitEvent(evt, waitMillis);
+          if (wait != WaitResult.SIGNALED) {
             // see the matching comment in readOverlapped: must drain via GetOverlappedResult(bWait=true)
             // before the native memory becomes eligible for GC.
             ExtendedKernel32.INSTANCE.CancelIoEx(handle, ol);
             IntByReference drained = new IntByReference();
             ExtendedKernel32.INSTANCE.GetOverlappedResult(handle, ol, drained, true);
-            throw new SocketTimeoutException("writeOverlapped: wait timed out (wait=" + wait + "); written="
-                                             + (totalWritten + Math.max(0, drained.getValue())) + "/" + len);
+            IOException failure = waitFailure(wait, "writeOverlapped", waitMillis);
+            if (failure instanceof InterruptedIOException) {
+              ((InterruptedIOException) failure).bytesTransferred = totalWritten + Math.max(0, drained.getValue());
+            }
+            log.debug("writeOverlapped gave up: {}; written={}/{}", wait, totalWritten + Math.max(0, drained.getValue()), len);
+            throw failure;
           }
         }
 
@@ -292,12 +296,57 @@ public final class NamedPipeUtils {
     return n;
   }
 
+  private enum WaitResult {
+    SIGNALED, TIMED_OUT, INTERRUPTED, FAILED
+  }
+
   /**
-   * Maps a Java-style timeout (0 = wait indefinitely) to a WaitForSingleObject timeout,
-   * where 0 would mean "don't wait at all".
+   * Upper bound for a single native wait, so that a pending operation notices {@link Thread#interrupt()}.
+   * A native WaitForSingleObject call can't be interrupted from Java, but callers rely on interrupts to
+   * cancel blocking reads, e.g. the docker-remote-api-client via kotlinx.coroutines' runInterruptible.
    */
-  private static int toWaitMillis(int timeoutMillis) {
-    return timeoutMillis <= 0 ? WinBase.INFINITE : timeoutMillis;
+  private static final int WAIT_SLICE_MS = 100;
+
+  /**
+   * Waits for the event to become signaled.
+   *
+   * @param timeoutMillis Java-style timeout, 0 waits indefinitely (WaitForSingleObject would treat 0 as "don't wait at all")
+   */
+  private static WaitResult awaitEvent(WinNT.HANDLE evt, int timeoutMillis) {
+    final long deadline = timeoutMillis <= 0 ? Long.MAX_VALUE : System.nanoTime() + timeoutMillis * 1_000_000L;
+    while (true) {
+      if (Thread.currentThread().isInterrupted()) {
+        return WaitResult.INTERRUPTED;
+      }
+      long sliceMs = WAIT_SLICE_MS;
+      if (deadline != Long.MAX_VALUE) {
+        long remainingMs = (deadline - System.nanoTime() + 999_999L) / 1_000_000L;
+        if (remainingMs <= 0) {
+          return WaitResult.TIMED_OUT;
+        }
+        sliceMs = Math.min(sliceMs, remainingMs);
+      }
+      int wait = Kernel32.INSTANCE.WaitForSingleObject(evt, (int) sliceMs);
+      if (wait == WinBase.WAIT_OBJECT_0) {
+        return WaitResult.SIGNALED;
+      }
+      if (wait != WinError.WAIT_TIMEOUT) {
+        log.debug("WaitForSingleObject returned {}, last error={}", wait, Kernel32.INSTANCE.GetLastError());
+        return WaitResult.FAILED;
+      }
+    }
+  }
+
+  private static IOException waitFailure(WaitResult wait, String operation, int timeoutMillis) {
+    switch (wait) {
+      case TIMED_OUT:
+        return new SocketTimeoutException(operation + " timed out after " + timeoutMillis + "ms");
+      case INTERRUPTED:
+        // the thread's interrupt status stays set
+        return new InterruptedIOException(operation + " interrupted");
+      default:
+        return new IOException(operation + " failed: WaitForSingleObject failed");
+    }
   }
 
   private static boolean isPeerClosed(int err) {
