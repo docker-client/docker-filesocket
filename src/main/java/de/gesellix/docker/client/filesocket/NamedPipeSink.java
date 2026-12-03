@@ -4,10 +4,7 @@ import java.io.IOException;
 
 import org.jetbrains.annotations.NotNull;
 
-import com.sun.jna.platform.win32.Kernel32;
-import com.sun.jna.platform.win32.WinError;
 import com.sun.jna.platform.win32.WinNT;
-import com.sun.jna.ptr.IntByReference;
 
 import okio.Buffer;
 import okio.Sink;
@@ -16,11 +13,11 @@ import okio.Timeout;
 public class NamedPipeSink implements Sink {
 
   private final WinNT.HANDLE handle;
-  private final int timeoutMillis;
+  private final Timeout timeout;
 
   public NamedPipeSink(WinNT.HANDLE handle, Timeout timeout) {
     this.handle = handle;
-    this.timeoutMillis = (int) timeout.timeoutNanos() / 1000;
+    this.timeout = timeout;
   }
 
   @Override
@@ -37,21 +34,8 @@ public class NamedPipeSink implements Sink {
     }
 
     byte[] data = source.readByteArray(byteCount);
-    IntByReference bytesWritten = new IntByReference();
-    //boolean ok = NamedPipeUtils.writeFromBuffer(handle, data, data.length, bytesWritten);
-    boolean ok = NamedPipeUtils.writeOverlapped(handle, data, data.length, bytesWritten, timeoutMillis);
-    if (!ok) {
-      int err = Kernel32.INSTANCE.GetLastError();
-      if (err == WinError.ERROR_OPERATION_ABORTED) {
-        // Expected when CancelIoEx() is called during close()
-        return;
-      }
-      throw new IOException("Failed to write to Named Pipe. WinError=" + err);
-    }
-
-    if (bytesWritten.getValue() <= 0) {
-      throw new IOException("No bytes written to Named Pipe");
-    }
+    int timeoutMillis = (int) (timeout.timeoutNanos() / 1_000_000);
+    NamedPipeUtils.writeOverlapped(handle, data, data.length, timeoutMillis);
   }
 
   @Override
