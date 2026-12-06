@@ -15,6 +15,7 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.file.FileSystemException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.concurrent.ExecutionException;
@@ -50,8 +51,10 @@ public class NamedPipeSocket extends FileSocket {
 
     socketPath = socketPath.replace("/", "\\\\");
 
-    // timeout == 0 means "wait indefinitely", matching java.net.Socket#connect
+    // timeout == 0 means "wait indefinitely", matching java.net.Socket#connect,
+    // but a pipe that doesn't exist (e.g. the server isn't running) fails after a default timeout
     long deadline = timeout == 0 ? Long.MAX_VALUE : System.currentTimeMillis() + timeout;
+    long notFoundDeadline = timeout == 0 ? System.currentTimeMillis() + NamedPipeUtils.DEFAULT_NOT_FOUND_TIMEOUT_MS : deadline;
     while (true) {
       try {
         channel = new AsynchronousFileByteChannel(
@@ -64,22 +67,31 @@ public class NamedPipeSocket extends FileSocket {
         connected.set(true);
         break;
       }
+      catch (NoSuchFileException e) {
+        if (System.currentTimeMillis() >= notFoundDeadline) {
+          throw new SocketTimeoutException("Named pipe " + socketPath + " not found within "
+              + (timeout == 0 ? NamedPipeUtils.DEFAULT_NOT_FOUND_TIMEOUT_MS : timeout) + "ms");
+        }
+        sleepBeforeRetry();
+      }
       catch (FileSystemException e) {
         if (System.currentTimeMillis() >= deadline) {
           throw new SocketTimeoutException("Connect timed out after " + timeout + "ms: " + e.getMessage());
         }
-        else {
-          // requires a bit more code and the net.java.dev.jna:jna dependency
-//          Kernel32.INSTANCE.WaitNamedPipe(socketFileName, 100);
-          try {
-            Thread.sleep(100);
-          }
-          catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Connect interrupted");
-          }
-        }
+        // requires a bit more code and the net.java.dev.jna:jna dependency
+//        Kernel32.INSTANCE.WaitNamedPipe(socketFileName, 100);
+        sleepBeforeRetry();
       }
+    }
+  }
+
+  private static void sleepBeforeRetry() throws InterruptedIOException {
+    try {
+      Thread.sleep(100);
+    }
+    catch (InterruptedException ignored) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("Connect interrupted");
     }
   }
 

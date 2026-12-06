@@ -204,6 +204,22 @@ class NamedPipeImplementationsTest {
       }
     }
 
+    @Test
+    void connectWithoutTimeoutFailsForMissingPipe() throws IOException {
+      // Regression test: OkHttp passes a connect timeout of 0 ("no timeout") by default, and a missing pipe
+      // (e.g. the Docker engine isn't running) made connect() retry forever instead of failing.
+      try (Socket socket = new NamedPipeSocketFactory(implementation()).createSocket()) {
+        FileSocket fileSocket = (FileSocket) socket;
+        String path = "//./pipe/missing_" + UUID.randomUUID();
+        InetAddress address = InetAddress.getByAddress(fileSocket.encodeHostname(path), new byte[]{0, 0, 0, 0});
+
+        long start = System.currentTimeMillis();
+        assertThrows(SocketTimeoutException.class, () -> socket.connect(new InetSocketAddress(address, 0), 0));
+        long duration = System.currentTimeMillis() - start;
+        assertTrue(duration < NamedPipeUtils.DEFAULT_NOT_FOUND_TIMEOUT_MS + 5000, "connect took " + duration + "ms");
+      }
+    }
+
     Socket connect(PipeServer server) throws IOException {
       Socket socket = new NamedPipeSocketFactory(implementation()).createSocket();
       FileSocket fileSocket = (FileSocket) socket;
