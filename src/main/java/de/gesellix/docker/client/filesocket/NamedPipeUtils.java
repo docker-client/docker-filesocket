@@ -23,11 +23,18 @@ public final class NamedPipeUtils {
 
   private static final Logger log = LoggerFactory.getLogger(NamedPipeUtils.class);
 
+  /**
+   * How long to wait for a pipe that doesn't exist (yet) when the caller sets no connect timeout (0).
+   * Without this cap, connecting to a server that isn't running (e.g. a stopped Docker engine) would block forever.
+   */
+  public static final int DEFAULT_NOT_FOUND_TIMEOUT_MS = 10_000;
+
   private NamedPipeUtils() {
   }
 
   /**
-   * @param totalTimeoutMs   overall deadline for the connect attempt, e.g. 15000. 0 means wait indefinitely.
+   * @param totalTimeoutMs   overall deadline for the connect attempt, e.g. 15000. 0 means wait indefinitely for a
+   *                         busy pipe, but at most {@link #DEFAULT_NOT_FOUND_TIMEOUT_MS} for a pipe that doesn't exist.
    * @param busyWaitCapMs    cap for a single WaitNamedPipe call, e.g. 2000
    * @param notFoundBaseSleepMs initial backoff while the pipe doesn't exist yet, e.g. 50
    */
@@ -40,6 +47,9 @@ public final class NamedPipeUtils {
     final long deadline = totalTimeoutMs == 0
         ? Long.MAX_VALUE
         : System.nanoTime() + (long) totalTimeoutMs * 1_000_000L;
+    final long notFoundDeadline = totalTimeoutMs == 0
+        ? System.nanoTime() + (long) DEFAULT_NOT_FOUND_TIMEOUT_MS * 1_000_000L
+        : deadline;
     int notFoundBackoff = notFoundBaseSleepMs;
     WinNT.HANDLE h;
 
@@ -85,8 +95,13 @@ public final class NamedPipeUtils {
 
       if (err == WinError.ERROR_FILE_NOT_FOUND) {
         log.debug("File not found; last error={}", err);
+        long notFoundRemainingMs = Math.max(0, (notFoundDeadline - System.nanoTime()) / 1_000_000L);
+        if (notFoundRemainingMs == 0) {
+          throw new SocketTimeoutException("Named pipe " + path + " not found within "
+              + (totalTimeoutMs == 0 ? DEFAULT_NOT_FOUND_TIMEOUT_MS : totalTimeoutMs) + "ms; last error=" + err);
+        }
         // server hasn't created the pipe yet -> short, exponential backoff
-        long sleepMs = remainingMs == Long.MAX_VALUE ? notFoundBackoff : Math.min(notFoundBackoff, remainingMs);
+        long sleepMs = Math.min(notFoundBackoff, notFoundRemainingMs);
         try {
           Thread.sleep(sleepMs);
         }
