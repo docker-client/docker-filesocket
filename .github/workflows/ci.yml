@@ -45,7 +45,7 @@ jobs:
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Install Docker on macOS
         if: matrix.os == 'macos-15-intel'
-        uses: douglascamata/setup-docker-macos-action@d5ccc6aae0ce23e7700154f5e63cc53e6433ac48 # v1.1.0
+        uses: ./.github/actions/docker-install-macos
       - name: Prepare Named Pipe integration test on Windows
         if: matrix.os == 'windows-latest'
         uses: ./.github/actions/create-named-pipe
