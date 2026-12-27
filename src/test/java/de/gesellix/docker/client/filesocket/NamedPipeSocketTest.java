@@ -158,7 +158,7 @@ class NamedPipeSocketTest {
 
   private Process createNamedPipeServer() throws InterruptedException, IOException {
     Process namedPipeServer;
-    String npipeImage = "ghcr.io/docker-client/npipe:2.1.1";
+    String npipeImage = "ghcr.io/docker-client/test-image:1.0.0";
     exec(5, TimeUnit.MINUTES, "docker", "pull", npipeImage);
     exec(1, TimeUnit.MINUTES, "docker", "create", "--name", "npipe", npipeImage);
     exec(1, TimeUnit.MINUTES, "docker", "cp", "npipe:/npipe.exe", "./npipe.exe");
