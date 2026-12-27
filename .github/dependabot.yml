@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+    groups:
+      # All steps using github/codeql-action must run the same version.
+      codeql:
+        patterns:
+          - "github/codeql-action*"
   - package-ecosystem: "gradle"
     directory: "/"
     schedule:
