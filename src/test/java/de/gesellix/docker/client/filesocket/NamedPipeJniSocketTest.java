@@ -327,7 +327,7 @@ class NamedPipeJniSocketTest {
     assertTrue(found, "Named pipe '" + pipeName + "' not found in system pipe list");
 
     // docker run --rm --name hijacking -it alpine:edge cat
-    // docker run --rm --name hijacking -it --entrypoint /cat gesellix/echo-server:2025-07-27T22-12-00
+    // docker run --rm --name hijacking -it --entrypoint /cat ghcr.io/docker-client/echo-server:2.1.1
     String containerId = "hijacking";
 
     // Connect to the Go npipe server
@@ -437,7 +437,7 @@ class NamedPipeJniSocketTest {
 
   private Process createNamedPipeServer(String pipeName) throws InterruptedException, IOException {
     Process namedPipeServer;
-    String npipeImage = "gesellix/npipe:2.0.0-202606131520";
+    String npipeImage = "ghcr.io/docker-client/npipe:2.1.1";
     exec(5, TimeUnit.MINUTES, "docker", "pull", npipeImage);
     exec(1, TimeUnit.MINUTES, "docker", "create", "--name", "npipe", npipeImage);
     exec(1, TimeUnit.MINUTES, "docker", "cp", "npipe:/npipe.exe", "./npipe.exe");
