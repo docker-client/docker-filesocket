@@ -62,7 +62,7 @@ public class UpgradeClient {
 //    String socketAddress = "/var/run/docker.sock";
 
     // docker run --rm --name hijacking -it alpine:edge cat
-    // docker run --rm --name hijacking -it --entrypoint /cat gesellix/echo-server:2025-07-27T22-12-00
+    // docker run --rm --name hijacking -it --entrypoint /cat ghcr.io/docker-client/echo-server:2.1.1
     HttpUrl url = new HttpUrl.Builder()
         .scheme("http")
         .host(new HostnameEncoder().encode(socketAddress) + SOCKET_MARKER)

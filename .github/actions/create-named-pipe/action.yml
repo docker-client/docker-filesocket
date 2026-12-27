@@ -14,7 +14,7 @@ runs:
         disown -h
       shell: bash
       env:
-        NPIPE_IMAGE: gesellix/npipe:2.0.0-202606131520
+        NPIPE_IMAGE: ghcr.io/docker-client/npipe:2.1.1
 branding:
   icon: "tag"
   color: "blue"
